@@ -101,7 +101,7 @@ supply, so the SDK never guesses at an application's storage layout.
 
 | Model | Kind | Download | SHA-256 checked | Languages |
 | --- | --- | --- | --- | --- |
-| Parakeet TDT 0.6B v3 int8 (batch default) | transducer | 487 MB | yes | 25 European |
+| Parakeet TDT 0.6B v3 int8 (batch default) | transducer | 488 MB | yes | 25 European |
 | Parakeet TDT 0.6B v2 int8 | transducer | 482 MB | yes | English |
 | Whisper turbo int8 | whisper | 564 MB | no | 99+ |
 | Whisper base.en int8 | whisper | 209 MB | no | English |

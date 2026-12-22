@@ -60,6 +60,11 @@
 - Fix the Parakeet TDT 0.6B v2 and Whisper turbo entries, whose download URLs
   returned 404: their IDs are now `sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8`
   and `sherpa-onnx-whisper-turbo`, matching the upstream archives.
+- Update the Parakeet TDT 0.6B v3 size and SHA-256 to the archive upstream
+  published on 14 December 2026, which keeps 29 encoder convolutions in
+  float32 so fewer words are missed. The earlier archive is gone from that
+  URL, so every new install failed its size check. Installed copies still
+  resolve.
 
 ## 0.1.1
 
