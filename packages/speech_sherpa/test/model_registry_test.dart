@@ -352,6 +352,280 @@ void main() {
       expectNothingInstalled(registry, model);
     }, timeout: hangs);
 
+    group('an unfinished download', () {
+      late Uint8List archive;
+      late SherpaRecognitionModel model;
+
+      setUp(() {
+        archive = completeArchive();
+        model = modelFor(archive);
+      });
+
+      SherpaModelRegistry registryWith(http.Client client) =>
+          SherpaModelRegistry(
+            root: root,
+            httpClientFactory: () => client,
+            stallTimeout: const Duration(milliseconds: 200),
+          );
+
+      /// Leaves the first half of [archive] behind.
+      Future<void> interrupt() => expectLater(
+        registryWith(
+          _FakeClient({model.archiveUrl: archive}, failAfterFirstChunk: true),
+        ).installRecognition(model),
+        throwsA(isA<http.ClientException>()),
+      );
+
+      List<File> kept() {
+        final directory = Directory('${root.path}/.downloads');
+        return directory.existsSync()
+            ? directory.listSync().whereType<File>().toList()
+            : const [];
+      }
+
+      Future<void> expectInstalls(
+        _FakeClient client, {
+        Matcher staged = isEmpty,
+      }) async {
+        final registry = registryWith(client);
+        final paths = await registry.installRecognition(model);
+        expect(File(paths.encoder).readAsStringSync(), 'encoder');
+        expect(Directory('${root.path}/.staging').listSync(), staged);
+        expect(kept(), isEmpty, reason: 'an install needs its download once');
+      }
+
+      final interruptions = <String, Future<void> Function()>{
+        'a dropped connection': interrupt,
+        'a stall': () => expectLater(
+          registryWith(
+            _FakeClient({model.archiveUrl: archive}, holdAfterFirstChunk: true),
+          ).installRecognition(model),
+          throwsA(isA<SpeechFailure>()),
+        ),
+        'cancelling': () async {
+          final controller = AudioCancellationController();
+          await expectLater(
+            registryWith(
+              _FakeClient({
+                model.archiveUrl: archive,
+              }, holdAfterFirstChunk: true),
+            ).installRecognition(
+              model,
+              cancellationToken: controller.token,
+              onProgress: (_) => controller.cancel(),
+            ),
+            throwsA(isA<AudioCancelledException>()),
+          );
+        },
+        'a body that ends early': () => expectLater(
+          registryWith(
+            _FakeClient({
+              model.archiveUrl: Uint8List.sublistView(
+                archive,
+                0,
+                archive.length ~/ 2,
+              ),
+            }, sendLength: false),
+          ).installRecognition(model),
+          throwsA(isA<SpeechFailure>()),
+        ),
+        'its process exiting': () async {
+          await interrupt();
+          // What an exited process leaves: its staging, with no lock held.
+          final abandoned = Directory('${root.path}/.staging/install-gone')
+            ..createSync(recursive: true);
+          final file = kept().single;
+          file.renameSync('${abandoned.path}/${file.uri.pathSegments.last}');
+        },
+      };
+      for (final MapEntry(key: name, value: interruption)
+          in interruptions.entries) {
+        test('continues where it stopped after $name', () async {
+          await interruption();
+          final client = _FakeClient({model.archiveUrl: archive}, ranges: true);
+          await expectInstalls(client);
+          expect(client.ranges, ['bytes=${archive.length ~/ 2}-']);
+        });
+      }
+
+      test('reports progress from where it stopped', () async {
+        await interrupt();
+        final progress = <double>[];
+        await registryWith(
+          _FakeClient({model.archiveUrl: archive}, ranges: true),
+        ).installRecognition(model, onProgress: progress.add);
+        final stopped = (archive.length ~/ 2) / archive.length;
+        expect(progress.first, closeTo(stopped * 0.8, 1e-9));
+      });
+
+      test('survives a second interruption', () async {
+        await interrupt();
+        await expectLater(
+          registryWith(
+            _FakeClient(
+              {model.archiveUrl: archive},
+              ranges: true,
+              failAfterFirstChunk: true,
+            ),
+          ).installRecognition(model),
+          throwsA(isA<http.ClientException>()),
+        );
+        final stopped = kept().single.lengthSync();
+        expect(stopped, greaterThan(archive.length ~/ 2));
+        final client = _FakeClient({model.archiveUrl: archive}, ranges: true);
+        await expectInstalls(client);
+        expect(client.ranges, ['bytes=$stopped-']);
+      });
+
+      test('is kept when the next try cannot connect', () async {
+        await interrupt();
+        await expectLater(
+          registryWith(
+            _FakeClient(const {}, statusCode: 503),
+          ).installRecognition(model),
+          throwsA(isA<SpeechFailure>()),
+        );
+        expect(kept().single.lengthSync(), archive.length ~/ 2);
+      });
+
+      test('starts over when the server ignores the range', () async {
+        await interrupt();
+        await expectInstalls(_FakeClient({model.archiveUrl: archive}));
+      });
+
+      test('that is damaged fails once, then starts over', () async {
+        await interrupt();
+        final bytes = kept().single.readAsBytesSync();
+        kept().single.writeAsBytesSync(bytes..[0] ^= 0xff);
+        final registry = registryWith(
+          _FakeClient({model.archiveUrl: archive}, ranges: true),
+        );
+        await expectLater(
+          registry.installRecognition(model),
+          throwsA(
+            isA<SpeechFailure>().having(
+              (f) => f.code,
+              'code',
+              'sherpa_model_download_corrupt',
+            ),
+          ),
+        );
+        expectNothingInstalled(registry, model);
+        expect(kept(), isEmpty);
+        final client = _FakeClient({model.archiveUrl: archive}, ranges: true);
+        await expectInstalls(client);
+        expect(client.ranges, [null]);
+      });
+
+      for (final (reply, status, range) in [
+        ('cannot serve the range', 416, null),
+        ('serves another range', 206, 'bytes 0-9/10'),
+      ]) {
+        test('starts over after a server $reply', () async {
+          await interrupt();
+          await expectLater(
+            registryWith(
+              _FakeClient(
+                {model.archiveUrl: archive},
+                statusCode: status,
+                contentRange: range,
+              ),
+            ).installRecognition(model),
+            throwsA(
+              isA<SpeechFailure>().having(
+                (f) => f.retryable,
+                'retryable',
+                isTrue,
+              ),
+            ),
+          );
+          final client = _FakeClient({model.archiveUrl: archive}, ranges: true);
+          await expectInstalls(client);
+          expect(client.ranges, [null]);
+        });
+      }
+
+      test('that was complete is not requested again', () async {
+        // Cancelled once every byte had arrived, before it was unpacked.
+        final controller = AudioCancellationController();
+        await expectLater(
+          registryWith(
+            _FakeClient({model.archiveUrl: archive}),
+          ).installRecognition(
+            model,
+            cancellationToken: controller.token,
+            onProgress: (progress) {
+              if (progress == 0.8) scheduleMicrotask(controller.cancel);
+            },
+          ),
+          throwsA(isA<AudioCancelledException>()),
+        );
+        expect(kept().single.lengthSync(), archive.length);
+        final client = _FakeClient(const {}, statusCode: 503);
+        await expectInstalls(client);
+        expect(client.requested, isEmpty);
+      });
+
+      test('is used by only one of two installs that run together', () async {
+        await interrupt();
+        final running = Completer<void>();
+        final controller = AudioCancellationController();
+        final first = _FakeClient(
+          {model.archiveUrl: archive},
+          ranges: true,
+          holdAfterFirstChunk: true,
+        );
+        final held =
+            SherpaModelRegistry(
+              root: root,
+              httpClientFactory: () => first,
+            ).installRecognition(
+              model,
+              cancellationToken: controller.token,
+              onProgress: (_) {
+                if (!running.isCompleted) running.complete();
+              },
+            );
+        await running.future;
+
+        final second = _FakeClient({model.archiveUrl: archive}, ranges: true);
+        await expectInstalls(second, staged: isNotEmpty);
+
+        expect(first.ranges, ['bytes=${archive.length ~/ 2}-']);
+        expect(second.ranges, [null]);
+        controller.cancel();
+        await expectLater(held, throwsA(isA<AudioCancelledException>()));
+      });
+
+      test('is not kept without a digest to check it against', () async {
+        final body = Uint8List.fromList(<int>[1, 2, 3, 4]);
+        final vad = SherpaFileModel(
+          id: 'test-vad',
+          displayName: 'Test VAD',
+          url: 'https://example.test/vad.onnx',
+          fileName: 'vad.onnx',
+          sizeBytes: body.length,
+        );
+        await expectLater(
+          SherpaModelRegistry(
+            root: root,
+            httpClientFactory: () =>
+                _FakeClient({vad.url: body}, failAfterFirstChunk: true),
+            vadModel: vad,
+          ).installVad(),
+          throwsA(isA<http.ClientException>()),
+        );
+        expect(kept(), isEmpty);
+      });
+
+      test('is removed by uninstalling the model', () async {
+        await interrupt();
+        expect(kept(), hasLength(1));
+        await SherpaModelRegistry(root: root).uninstallRecognition(model);
+        expect(kept(), isEmpty);
+      });
+    });
+
     test('a slow disk holds the download back', () async {
       final body = noise(2 << 20);
       final vad = SherpaFileModel(
@@ -1187,7 +1461,9 @@ final class _FakeClient extends http.BaseClient {
     this.holdHeaders = false,
     this.ignoreClose = false,
     this.statusCodes = const {},
-  });
+    bool ranges = false,
+    this.contentRange,
+  }) : _servesRanges = ranges;
 
   final Map<String, Uint8List> _bodies;
   final int statusCode;
@@ -1211,6 +1487,15 @@ final class _FakeClient extends http.BaseClient {
   /// Status codes that replace [statusCode] for particular URLs.
   final Map<String, int> statusCodes;
 
+  /// Whether a request for a range gets only that range.
+  final bool _servesRanges;
+
+  /// The `content-range` every response declares.
+  final String? contentRange;
+
+  /// The range each request asked for, or null.
+  final List<String?> ranges = <String?>[];
+
   final List<String> requested = <String>[];
   bool closed = false;
   final _hold = Completer<void>();
@@ -1221,10 +1506,27 @@ final class _FakeClient extends http.BaseClient {
     requested.add(url);
     if (holdHeaders) await Completer<void>().future;
     final body = _bodies[url] ?? Uint8List(0);
+    final range = request.headers[HttpHeaders.rangeHeader];
+    ranges.add(range);
+    if (_servesRanges && range != null) {
+      final start = int.parse(RegExp(r'\d+').firstMatch(range)!.group(0)!);
+      final rest = Uint8List.sublistView(body, start);
+      return http.StreamedResponse(
+        _chunks(rest),
+        206,
+        contentLength: rest.length,
+        headers: {
+          HttpHeaders.contentRangeHeader:
+              'bytes $start-${body.length - 1}/${body.length}',
+        },
+        request: request,
+      );
+    }
     return http.StreamedResponse(
       _chunks(body),
       statusCodes[url] ?? statusCode,
       contentLength: sendLength ? body.length : null,
+      headers: {HttpHeaders.contentRangeHeader: ?contentRange},
       request: request,
     );
   }

@@ -118,15 +118,24 @@ under the registry root, rejects a download whose size or digest differs,
 extracts there, and only then moves the model's own directory into place;
 anything else the archive holds is discarded, so an install never touches
 other files under the root. A short, corrupt, interrupted or cancelled install
-leaves nothing behind, so the model stays unresolved, and staging left by a
-process that exited mid-install is removed by the next install. Every
-`install*` method takes an `AudioCancellationToken`; a cancelled install
+leaves the model unresolved, and staging left by a process that exited
+mid-install is removed by the next install.
+
+An install that does not finish keeps what it downloaded in a `.downloads`
+directory under the root, when the catalog has the file's SHA-256. The next
+install of the same file requests only the missing bytes. It still checks the
+size and SHA-256 of the whole file, and starts over if the server does not
+support ranges or the bytes are wrong. Only a finished install or
+`uninstallRecognition` removes an unfinished download, so uninstall a model
+that your app stops offering.
+
+Every `install*` method takes an `AudioCancellationToken`; a cancelled install
 throws `AudioCancelledException`. A download that receives nothing for
-`stallTimeout` (30 s by default) fails as `sherpa_model_download_stalled`,
-and both the stall and cancellation end the install even on a transport
-that keeps its stream open after the client closes. The body is written with
-disk backpressure, so a slow disk slows the download instead of buffering it
-in memory. Archives unpack with the system's `tar` where there is one, which
+`stallTimeout` (30 s by default) fails as `sherpa_model_download_stalled`, and
+both the stall and cancellation end the install even on a transport that keeps
+its stream open after the client closes. The body is written with disk
+backpressure, so a slow disk slows the download instead of buffering it in
+memory. Archives unpack with the system's `tar` where there is one, which
 reports progress; elsewhere the bundled decoder unpacks them in a worker
 isolate that cancellation stops.
 

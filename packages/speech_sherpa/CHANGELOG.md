@@ -7,8 +7,12 @@
   models, Silero VAD and WeSpeaker). A download of another size or digest
   fails with `sherpa_model_download_incomplete` or
   `sherpa_model_download_corrupt`, extraction happens in a `.staging`
-  directory, and files move into place only once complete. A failed install
-  leaves nothing behind.
+  directory, and files move into place only once complete.
+- An interrupted, stalled or cancelled download continues where it stopped.
+  The bytes stay in a `.downloads` directory under the registry root, also
+  when the process exits, and the next install requests only the rest. The
+  size and SHA-256 checks still cover the whole file. Files without a catalog
+  SHA-256 start over. `uninstallRecognition` removes the kept bytes.
 - A recognition install writes `.speech_sherpa_install.json` with each
   file's size, and `resolveRecognition` returns a model only while every file
   still matches it. A truncated or deleted file, or a directory without the
