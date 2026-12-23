@@ -34,9 +34,15 @@ typedef SherpaInstallProgress = void Function(double progress);
 ///
 /// An install downloads into a staging directory under [root], checks the
 /// exact byte count and, when the catalog knows it, the SHA-256, extracts
-/// there, and only then moves the files into place. A short, corrupt,
-/// interrupted or cancelled install leaves nothing behind, so the model stays
-/// unresolved until a later install succeeds.
+/// there, and only then moves the files into place. The model stays
+/// unresolved until an install succeeds.
+///
+/// When an install fails, is cancelled or ends with its process, the bytes it
+/// downloaded are kept in a `.downloads` directory under [root], and the next
+/// install asks the server only for the rest. The size and SHA-256 checks
+/// cover the whole file, however many installs it took. Only a download whose
+/// SHA-256 the catalog knows is kept, because nothing else proves that the
+/// parts belong together.
 final class SherpaModelRegistry {
   /// Creates a registry rooted at [root].
   ///
@@ -156,8 +162,8 @@ final class SherpaModelRegistry {
   ///
   /// Only the archive's [SherpaRecognitionModel.unpackedDirName] directory
   /// moves into [root]; anything else the archive holds is discarded.
-  /// Cancelling [cancellationToken] stops the download and discards it,
-  /// throwing [AudioCancelledException].
+  /// Cancelling [cancellationToken] stops the install, throwing
+  /// [AudioCancelledException]; a later install continues its download.
   Future<SherpaRecognitionModelPaths> installRecognition(
     SherpaRecognitionModel model, {
     SherpaInstallProgress? onProgress,
@@ -211,13 +217,12 @@ final class SherpaModelRegistry {
     }
     final staging = await _openStaging();
     try {
-      final staged = File(p.join(staging.directory.path, vadModel.fileName));
-      await _download(
+      final staged = await _download(
         name: vadModel.displayName,
         url: vadModel.url,
         expectedBytes: vadModel.sizeBytes,
         expectedSha256: vadModel.sha256,
-        target: staged,
+        staging: staging.directory,
         onProgress: onProgress,
         cancellationToken: cancellationToken,
       );
@@ -227,7 +232,7 @@ final class SherpaModelRegistry {
       );
       onProgress?.call(1);
     } finally {
-      await staging.discard();
+      await _closeStaging(staging);
     }
     final resolved = resolveVad();
     if (resolved == null) {
@@ -280,17 +285,18 @@ final class SherpaModelRegistry {
               : (progress) => onProgress(progress * 0.5),
           cancellationToken: cancellationToken,
         );
-        await _download(
+        final embedding = await _download(
           name: embeddingModel.displayName,
           url: embeddingModel.url,
           expectedBytes: embeddingModel.sizeBytes,
           expectedSha256: embeddingModel.sha256,
-          target: File(p.join(unpacked.path, embeddingModel.fileName)),
+          staging: staging,
           onProgress: onProgress == null
               ? null
               : (progress) => onProgress(0.5 + progress * 0.5),
           cancellationToken: cancellationToken,
         );
+        await embedding.rename(p.join(unpacked.path, embeddingModel.fileName));
       },
     );
     final resolved = resolveDiarization();
@@ -304,11 +310,15 @@ final class SherpaModelRegistry {
     return resolved;
   }
 
-  /// Removes an installed recognition model.
+  /// Removes an installed recognition model, and what an unfinished install
+  /// of it downloaded.
   Future<void> uninstallRecognition(SherpaRecognitionModel model) async {
     final dir = recognitionDirectory(model);
     if (dir.existsSync()) {
       await dir.delete(recursive: true);
+    }
+    if (model.archiveSha256 case final sha256?) {
+      _deleteQuietly(_keptDownload(sha256));
     }
   }
 
@@ -421,9 +431,10 @@ final class SherpaModelRegistry {
       if (manifestAtRoot) {
         await _promote(stagedManifest, installedManifest.path);
       }
+      staging.installed = true;
       onProgress?.call(1);
     } finally {
-      await staging.discard();
+      await _closeStaging(staging);
     }
   }
 
@@ -439,13 +450,12 @@ final class SherpaModelRegistry {
     SherpaInstallProgress? onProgress,
     AudioCancellationToken? cancellationToken,
   }) async {
-    final archive = File(p.join(staging.path, p.basename(url)));
-    await _download(
+    final archive = await _download(
       name: name,
       url: url,
       expectedBytes: expectedBytes,
       expectedSha256: expectedSha256,
-      target: archive,
+      staging: staging,
       onProgress: onProgress == null
           ? null
           : (progress) => onProgress(progress * 0.8),
@@ -522,7 +532,7 @@ final class SherpaModelRegistry {
   /// The install holds an exclusive lock on a sibling `.lock` file while the
   /// directory exists. Before creating its own, it removes every staging
   /// directory whose lock nobody holds: the leftovers of an install whose
-  /// process exited before it could clean up.
+  /// process exited before it could clean up. Their downloads are kept.
   Future<_Staging> _openStaging() async {
     final parent = Directory(p.join(root.path, '.staging'));
     await parent.create(recursive: true);
@@ -549,7 +559,7 @@ final class SherpaModelRegistry {
     }
   }
 
-  static Future<void> _sweepAbandonedStaging(Directory parent) async {
+  Future<void> _sweepAbandonedStaging(Directory parent) async {
     final List<FileSystemEntity> entries;
     try {
       entries = parent.listSync();
@@ -579,6 +589,7 @@ final class SherpaModelRegistry {
       try {
         final directory = Directory(directoryPath);
         if (directory.existsSync()) {
+          await _keepDownloads(directory);
           await directory.delete(recursive: true);
         }
       } on FileSystemException {
@@ -590,6 +601,55 @@ final class SherpaModelRegistry {
     }
   }
 
+  /// Ends an install's use of [staging], keeping its downloads unless the
+  /// install succeeded.
+  Future<void> _closeStaging(_Staging staging) async {
+    if (!staging.installed) await _keepDownloads(staging.directory);
+    await staging.discard();
+  }
+
+  static const String _downloadSuffix = '.download';
+
+  /// Where the download with this [sha256] waits for the next install.
+  ///
+  /// An install moves the file into its staging directory before it uses it,
+  /// so two installs never write to the same one.
+  File _keptDownload(String sha256) =>
+      File(p.join(root.path, '.downloads', '$sha256$_downloadSuffix'));
+
+  /// Moves the downloads in [staging] to where the next install finds them.
+  /// Where another install already left more of a file, that one stays. A file
+  /// that cannot move is lost with its staging directory, which only costs
+  /// downloading it again.
+  Future<void> _keepDownloads(Directory staging) async {
+    try {
+      for (final file in staging.listSync().whereType<File>()) {
+        if (!file.path.endsWith(_downloadSuffix)) continue;
+        final kept = _keptDownload(p.basenameWithoutExtension(file.path));
+        if (kept.existsSync() && kept.lengthSync() >= file.lengthSync()) {
+          continue;
+        }
+        await kept.parent.create(recursive: true);
+        await file.rename(kept.path);
+      }
+    } on FileSystemException {
+      // Downloaded again by the next install.
+    }
+  }
+
+  /// The file in [staging] that the download with this [sha256] writes to,
+  /// holding what an earlier install left of it.
+  Future<File> _claimDownload(Directory staging, String sha256) async {
+    final file = File(p.join(staging.path, '$sha256$_downloadSuffix'));
+    final kept = _keptDownload(sha256);
+    try {
+      if (kept.existsSync()) await kept.rename(file.path);
+    } on FileSystemException {
+      // Another install took it first.
+    }
+    return file;
+  }
+
   static void _deleteQuietly(File file) {
     try {
       if (file.existsSync()) file.deleteSync();
@@ -598,8 +658,66 @@ final class SherpaModelRegistry {
     }
   }
 
-  /// Streams [url] into [target], checking its exact size and, when known,
-  /// its SHA-256 as the bytes arrive.
+  /// Downloads [url] into [staging] and returns the file, once its exact size
+  /// and, when known, its SHA-256 match.
+  ///
+  /// A download with a known SHA-256 continues from the bytes an earlier
+  /// install left. Bytes that turn out to be wrong are deleted, so the next
+  /// install starts over instead of failing the same way.
+  Future<File> _download({
+    required String name,
+    required String url,
+    required int expectedBytes,
+    required String? expectedSha256,
+    required Directory staging,
+    SherpaInstallProgress? onProgress,
+    AudioCancellationToken? cancellationToken,
+  }) async {
+    cancellationToken?.throwIfCancelled();
+    final target = expectedSha256 == null
+        ? File(p.join(staging.path, p.basename(url)))
+        : await _claimDownload(staging, expectedSha256);
+    var hash = _Sha256();
+    var received = 0;
+    if (target.existsSync()) {
+      await for (final chunk in target.openRead()) {
+        cancellationToken?.throwIfCancelled();
+        hash.add(chunk);
+        received += chunk.length;
+        onProgress?.call((received / expectedBytes).clamp(0, 1));
+      }
+    }
+    if (received < expectedBytes) {
+      (hash, received) = await _transfer(
+        name: name,
+        url: url,
+        expectedBytes: expectedBytes,
+        target: target,
+        hash: hash,
+        offset: received,
+        onProgress: onProgress,
+        cancellationToken: cancellationToken,
+      );
+    }
+    if (received != expectedBytes) {
+      if (received > expectedBytes) _deleteQuietly(target);
+      throw _sizeMismatch(name, expectedBytes, received);
+    }
+    if (expectedSha256 != null && hash.close() != expectedSha256) {
+      _deleteQuietly(target);
+      throw sherpaSpeechFailure(
+        'sherpa_model_download_corrupt',
+        'install',
+        'The $name download is corrupt. Try again.',
+        retryable: true,
+      );
+    }
+    return target;
+  }
+
+  /// Streams [url] into [target] from byte [offset], which [hash] already
+  /// covers, and returns the hash and count of the bytes [target] then holds.
+  /// A server that sends the whole file instead replaces what was there.
   ///
   /// One deadline covers the wait for the response and the gaps between
   /// chunks. When it passes, or [cancellationToken] fires, the transfer
@@ -607,16 +725,16 @@ final class SherpaModelRegistry {
   /// cancelled and the client closed, but the wait never depends on the
   /// transport honouring either. The body is written through an awaited
   /// `addStream`, so a slow disk pauses the download instead of buffering it.
-  Future<void> _download({
+  Future<(_Sha256, int)> _transfer({
     required String name,
     required String url,
     required int expectedBytes,
-    required String? expectedSha256,
     required File target,
+    required _Sha256 hash,
+    required int offset,
     SherpaInstallProgress? onProgress,
     AudioCancellationToken? cancellationToken,
   }) async {
-    cancellationToken?.throwIfCancelled();
     final client = _httpClientFactory();
     // Settles the transfer: completed once every byte is on disk, failed by
     // the first error, the deadline or cancellation.
@@ -646,10 +764,16 @@ final class SherpaModelRegistry {
     Future<void>? writing;
     try {
       arm();
+      final request = http.Request('GET', Uri.parse(url));
+      if (offset > 0) {
+        // A range counts the bytes as sent, so they must not be compressed.
+        request.headers[HttpHeaders.rangeHeader] = 'bytes=$offset-';
+        request.headers[HttpHeaders.acceptEncodingHeader] = 'identity';
+      }
       final http.StreamedResponse response;
       try {
         response = await Future.any(<Future<http.StreamedResponse>>[
-          client.send(http.Request('GET', Uri.parse(url))),
+          client.send(request),
           outcome.future.then<http.StreamedResponse>(
             (_) => throw StateError('settled before the response'),
           ),
@@ -659,7 +783,18 @@ final class SherpaModelRegistry {
         if (outcome.isCompleted) await outcome.future;
         rethrow;
       }
-      if (response.statusCode != 200) {
+      final resumed = offset > 0 && response.statusCode == 206;
+      if (offset > 0 && response.statusCode == 416 ||
+          resumed && !_continuesAt(response, offset, expectedBytes)) {
+        _deleteQuietly(target);
+        throw sherpaSpeechFailure(
+          'sherpa_model_download_failed',
+          'install',
+          'The $name download could not continue. Try again.',
+          retryable: true,
+        );
+      }
+      if (response.statusCode != 200 && !resumed) {
         throw sherpaSpeechFailure(
           'sherpa_model_download_failed',
           'install',
@@ -667,13 +802,12 @@ final class SherpaModelRegistry {
           retryable: response.statusCode >= 500,
         );
       }
+      final hasher = resumed ? hash : _Sha256();
+      var received = resumed ? offset : 0;
       final length = response.contentLength;
-      if (length != null && length != expectedBytes) {
-        throw _sizeMismatch(name, expectedBytes, length);
+      if (length != null && received + length != expectedBytes) {
+        throw _sizeMismatch(name, expectedBytes, received + length);
       }
-      final digest = _DigestSink();
-      final hasher = crypto.sha256.startChunkedConversion(digest);
-      var received = 0;
       final controller = checked = StreamController<List<int>>(
         sync: true,
         // A disk that is still writing is not a stalled network.
@@ -687,7 +821,9 @@ final class SherpaModelRegistry {
           body?.resume();
         },
       );
-      final output = sink = target.openWrite();
+      final output = sink = target.openWrite(
+        mode: resumed ? FileMode.append : FileMode.write,
+      );
       writing = output.addStream(controller.stream).then((_) {
         if (!outcome.isCompleted) outcome.complete();
       }, onError: fail);
@@ -715,18 +851,7 @@ final class SherpaModelRegistry {
       deadline?.cancel();
       await output.close();
       sink = null;
-      hasher.close();
-      if (received != expectedBytes) {
-        throw _sizeMismatch(name, expectedBytes, received);
-      }
-      if (expectedSha256 != null && digest.value.toString() != expectedSha256) {
-        throw sherpaSpeechFailure(
-          'sherpa_model_download_corrupt',
-          'install',
-          'The $name download is corrupt. Try again.',
-          retryable: true,
-        );
-      }
+      return (hasher, received);
     } finally {
       deadline?.cancel();
       registration?.dispose();
@@ -735,10 +860,21 @@ final class SherpaModelRegistry {
         await writing;
         await sink?.close();
       } on Object {
-        // The transfer already failed; the staged file is discarded.
+        // The transfer already failed; its error is the one to report.
       }
       client.close();
     }
+  }
+
+  /// Whether a partial [response] starts at byte [offset] of a file of
+  /// [expectedBytes].
+  static bool _continuesAt(
+    http.StreamedResponse response,
+    int offset,
+    int expectedBytes,
+  ) {
+    final range = response.headers[HttpHeaders.contentRangeHeader];
+    return range == 'bytes $offset-${expectedBytes - 1}/$expectedBytes';
   }
 
   static SpeechFailure _stalled(String name) => sherpaSpeechFailure(
@@ -875,17 +1011,20 @@ final class SherpaModelRegistry {
       );
 }
 
-/// Holds the digest a chunked hash produces.
-final class _DigestSink implements Sink<crypto.Digest> {
-  crypto.Digest? _value;
+/// A SHA-256 over bytes that arrive in chunks.
+final class _Sha256 {
+  late final ByteConversionSink _input = crypto.sha256.startChunkedConversion(
+    ChunkedConversionSink.withCallback((digests) => _digest = digests.single),
+  );
+  late final crypto.Digest _digest;
 
-  crypto.Digest get value => _value!;
+  void add(List<int> chunk) => _input.add(chunk);
 
-  @override
-  void add(crypto.Digest data) => _value = data;
-
-  @override
-  void close() {}
+  /// Ends the input and returns its digest in hex.
+  String close() {
+    _input.close();
+    return '$_digest';
+  }
 }
 
 /// One install's staging directory and the lock that marks it in use.
@@ -896,6 +1035,9 @@ final class _Staging {
   final File _lockFile;
   final RandomAccessFile _lock;
   final String _key;
+
+  /// Whether the install succeeded, so its downloads are no longer needed.
+  bool installed = false;
 
   /// Deletes the directory, then releases and removes its lock.
   Future<void> discard() async {
